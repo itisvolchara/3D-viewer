@@ -21,6 +21,8 @@
   ul { list-style:none; padding:0; margin:0 0 20px; border-top:1px solid var(--line); }
   li { display:flex; justify-content:space-between; align-items:center; padding:8px 0; border-bottom:1px solid var(--line); }
   li button { padding:4px 10px; }
+  .opts label { color:var(--muted); font-size:16px; }
+  select { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:6px; font:inherit; }
   #status { color:var(--accent); min-height:1.5em; }
   .hint { font-size:16px; border-left:3px solid var(--line); padding-left:12px; }
 </style>
@@ -40,11 +42,17 @@
     <button id="demo">Демо-модель</button>
     <button id="enter" disabled>Войти в MR</button>
   </div>
+  <div class="row opts">
+    <label>Единицы в STL/OBJ:
+      <select id="unit"><option value="0.001" selected>миллиметры</option><option value="0.01">сантиметры</option><option value="1">метры</option></select>
+    </label>
+    <label><input type="checkbox" id="fit"> Вписать в 30 см</label>
+  </div>
   <ul id="list"></ul>
   <p id="status"></p>
-  <p class="hint">Одна рука: сведите большой и указательный пальцы рядом с моделью и двигайте или вращайте её.
-    Две руки: сведите пальцы обеими руками и разводите руки, чтобы увеличить, или сводите, чтобы уменьшить.
-    Контроллеры тоже работают: курок вместо щипка.</p>
+  <p class="hint">Одна рука: коснитесь модели и сведите большой и указательный пальцы. Хват срабатывает, только если точка щипка находится не дальше 3 см от модели.
+    Можно держать по модели в каждой руке. Если обе руки держат одну модель, разводите руки, чтобы увеличить, и сводите, чтобы уменьшить.
+    Точка у пальцев: белая, когда рядом ничего нет; бирюзовая, когда можно брать; жёлтая, когда модель схвачена; красная, когда щипок сделан мимо.</p>
 </main>
 
 <script type="module">
@@ -70,19 +78,29 @@ scene.add(sun);
 const models = [];
 const material = () => new THREE.MeshStandardMaterial({ color: 0x8fb0ff, roughness: 0.5, metalness: 0.1 });
 
-function addModel(object, name) {
+function addModel(object, name, unit = 1, fit = false) {
   object.updateMatrixWorld(true);
-  const box = new THREE.Box3().setFromObject(object);
+  let box = new THREE.Box3().setFromObject(object);
   const size = box.getSize(new THREE.Vector3());
   object.position.sub(box.getCenter(new THREE.Vector3()));
+  object.updateMatrixWorld(true);
+  box = new THREE.Box3().setFromObject(object); // габариты в локальных координатах модели
   const holder = new THREE.Group();
   holder.add(object);
-  holder.scale.setScalar(0.3 / Math.max(size.x, size.y, size.z, 1e-6)); // самая длинная сторона = 30 см
+  // по умолчанию оригинальный размер: единицы файла * unit = метры
+  holder.scale.setScalar(fit ? 0.3 / Math.max(size.x, size.y, size.z, 1e-9) : unit);
   holder.position.set(0, 1.2, -0.6);
-  holder.userData.name = name;
+  holder.userData = { name, box, real: size.clone().multiplyScalar(unit), fit };
   scene.add(holder);
   models.push(holder);
   refreshUI();
+}
+
+function sizeLabel(m) {
+  const r = m.userData.real, mx = Math.max(r.x, r.y, r.z);
+  const [k, u] = mx >= 1 ? [1, 'м'] : mx >= 0.1 ? [100, 'см'] : [1000, 'мм'];
+  const f = v => (v * k).toFixed(k === 1 ? 2 : 0);
+  return f(r.x) + ' × ' + f(r.y) + ' × ' + f(r.z) + ' ' + u + (m.userData.fit ? ' (вписан в 30 см)' : '');
 }
 
 async function loadFile(file) {
@@ -102,7 +120,7 @@ async function loadFile(file) {
   } else {
     throw new Error('Формат .' + ext + ' не поддерживается');
   }
-  addModel(obj, file.name);
+  addModel(obj, file.name, (ext === 'glb' || ext === 'gltf') ? 1 : parseFloat($('unit').value), $('fit').checked);
 }
 
 $('file').addEventListener('change', async e => {
@@ -113,7 +131,7 @@ $('file').addEventListener('change', async e => {
   e.target.value = '';
 });
 $('demo').onclick = () => {
-  addModel(new THREE.Mesh(new THREE.TorusKnotGeometry(1, 0.35, 160, 24), material()), 'Демо: торический узел');
+  addModel(new THREE.Mesh(new THREE.TorusKnotGeometry(1, 0.35, 160, 24), material()), 'Демо: торический узел', 0.05);
 };
 
 function refreshUI() {
@@ -122,7 +140,7 @@ function refreshUI() {
   models.forEach(m => {
     const li = document.createElement('li');
     const span = document.createElement('span');
-    span.textContent = m.userData.name;
+    span.textContent = m.userData.name + ' — ' + sizeLabel(m);
     const b = document.createElement('button');
     b.textContent = 'Убрать';
     b.onclick = () => { scene.remove(m); models.splice(models.indexOf(m), 1); refreshUI(); };
@@ -167,7 +185,7 @@ ctrls.forEach((c, i) => {
   c.addEventListener('selectend', () => { selecting[i] = false; });
 });
 
-const sources = [0, 1].map(() => ({ valid: false, pinching: false, pos: new THREE.Vector3(), quat: new THREE.Quaternion() }));
+const sources = [0, 1].map(() => ({ raw: false, cnt: 0, was: false, hold: null, rel: null, valid: false, pinching: false, pos: new THREE.Vector3(), quat: new THREE.Quaternion() }));
 const dots = sources.map(() => {
   const d = new THREE.Mesh(new THREE.SphereGeometry(0.012), new THREE.MeshBasicMaterial({ color: 0xffffff }));
   d.visible = false;
@@ -176,6 +194,11 @@ const dots = sources.map(() => {
 });
 
 const A = new THREE.Vector3(), B = new THREE.Vector3(), ONE = new THREE.Vector3(1, 1, 1);
+// Настройки щипка: зазор между подушечками (м) с учётом толщины пальцев
+const PINCH_START = 0.004;  // щипок начинается, когда зазор меньше
+const PINCH_END = 0.018;    // щипок заканчивается, когда зазор больше
+const PINCH_FRAMES = 3;     // сколько кадров подряд он должен держаться
+const GRAB_DIST = 0.03;     // макс. расстояние от точки щипка до модели, м
 
 function updateSource(i) {
   const s = sources[i], h = hands[i];
@@ -187,66 +210,92 @@ function updateSource(i) {
     s.valid = true;
     s.pos.addVectors(A, B).multiplyScalar(0.5);
     wrist.getWorldQuaternion(s.quat);
-    s.pinching = s.pinching ? d < 0.04 : d < 0.022; // гистерезис
+    const gap = d - ((tip.jointRadius ?? 0.008) + (thumb.jointRadius ?? 0.008));
+    s.raw = s.raw ? gap < PINCH_END : gap < PINCH_START; // гистерезис
+    s.cnt = s.raw ? s.cnt + 1 : 0;
+    s.pinching = s.raw && s.cnt >= PINCH_FRAMES;       // антидребезг
   } else if (selecting[i]) {
     ctrls[i].getWorldPosition(s.pos);
     ctrls[i].getWorldQuaternion(s.quat);
     s.valid = true;
-    s.pinching = true;
+    s.pinching = s.raw = true;
   } else {
     s.valid = false;
-    s.pinching = false;
+    s.pinching = s.raw = false;
+    s.cnt = 0;
   }
   dots[i].visible = s.valid;
   dots[i].position.copy(s.pos);
-  dots[i].material.color.set(s.pinching ? 0xffd34d : 0xffffff);
 }
 
+const tmp = new THREE.Vector3(), ctr = new THREE.Vector3();
 function pick(p) {
-  let best = null, bd = 0.25;
+  let best = null, bd = Infinity, bc = Infinity;
   for (const m of models) {
-    const d = new THREE.Box3().setFromObject(m).distanceToPoint(p);
-    if (d < bd) { bd = d; best = m; }
+    m.updateMatrixWorld(true);
+    tmp.copy(p);
+    m.worldToLocal(tmp);
+    const box = m.userData.box;
+    const d = box.distanceToPoint(tmp) * m.scale.x;         // 0, если точка внутри
+    if (d > GRAB_DIST) continue;
+    const c = tmp.distanceTo(box.getCenter(ctr)) * m.scale.x;
+    if (d < bd - 1e-6 || (Math.abs(d - bd) <= 1e-6 && c < bc)) { best = m; bd = d; bc = c; }
   }
   return best;
 }
 
-let grab = { mode: 0 };
 const hm = new THREE.Matrix4();
+let two = null;
+
+function beginSingle(s, m) {
+  m.updateMatrix();
+  hm.compose(s.pos, s.quat, ONE);
+  s.hold = m;
+  s.rel = hm.clone().invert().multiply(m.matrix);
+}
+function beginTwo(m, a, b) {
+  const v = new THREE.Vector3().subVectors(b.pos, a.pos);
+  two = { m, a, b, d0: Math.max(v.length(), 1e-4),
+          mid0: new THREE.Vector3().addVectors(a.pos, b.pos).multiplyScalar(0.5),
+          dir0: v.normalize(), p0: m.position.clone(), q0: m.quaternion.clone(), s0: m.scale.x };
+  a.hold = b.hold = m;
+}
 
 function interact() {
-  const act = sources.filter(s => s.pinching);
-  if (act.length === 0) { grab = { mode: 0 }; return; }
-
-  if (act.length === 1) {
-    const s = act[0];
-    if (grab.mode !== 1 || grab.src !== s) {
+  for (const s of sources) {
+    if (s.pinching && !s.was) {                 // хват только в момент начала щипка
       const m = pick(s.pos);
-      if (!m) { grab = { mode: -1 }; return; }
-      m.updateMatrix();
-      hm.compose(s.pos, s.quat, ONE);
-      grab = { mode: 1, src: s, m, rel: hm.clone().invert().multiply(m.matrix) };
+      if (m) {
+        const o = sources.find(x => x !== s && x.pinching && x.hold === m);
+        if (o) beginTwo(m, o, s); else beginSingle(s, m);
+      }
     }
-    hm.compose(s.pos, s.quat, ONE).multiply(grab.rel).decompose(grab.m.position, grab.m.quaternion, grab.m.scale);
-    return;
+    if (!s.pinching && s.hold) {
+      s.hold = null;
+      if (two && (two.a === s || two.b === s)) {
+        const o = two.a === s ? two.b : two.a;
+        two = null;
+        if (o.pinching && o.hold) beginSingle(o, o.hold);
+      }
+    }
+    s.was = s.pinching;
   }
 
-  const [a, b] = act;
-  const mid = new THREE.Vector3().addVectors(a.pos, b.pos).multiplyScalar(0.5);
-  const v = new THREE.Vector3().subVectors(b.pos, a.pos);
-  const dist = Math.max(v.length(), 1e-4);
-  if (grab.mode !== 2) {
-    const m = grab.mode === 1 ? grab.m : pick(mid);
-    if (!m) { grab = { mode: -1 }; return; }
-    grab = { mode: 2, m, d0: dist, mid0: mid.clone(), dir0: v.clone().normalize(),
-             p0: m.position.clone(), q0: m.quaternion.clone(), s0: m.scale.x };
+  if (two) {
+    const { m, a, b } = two;
+    const mid = new THREE.Vector3().addVectors(a.pos, b.pos).multiplyScalar(0.5);
+    const v = new THREE.Vector3().subVectors(b.pos, a.pos);
+    const k = Math.max(v.length(), 1e-4) / two.d0;
+    const q = new THREE.Quaternion().setFromUnitVectors(two.dir0, v.normalize());
+    m.scale.setScalar(THREE.MathUtils.clamp(two.s0 * k, 0.001, 20));
+    const kk = m.scale.x / two.s0;
+    m.quaternion.copy(q).multiply(two.q0);
+    m.position.copy(two.p0).sub(two.mid0).multiplyScalar(kk).applyQuaternion(q).add(mid);
+  } else {
+    for (const s of sources) {
+      if (s.hold) hm.compose(s.pos, s.quat, ONE).multiply(s.rel).decompose(s.hold.position, s.hold.quaternion, s.hold.scale);
+    }
   }
-  const q = new THREE.Quaternion().setFromUnitVectors(grab.dir0, v.clone().normalize());
-  const k = dist / grab.d0;
-  const m = grab.m;
-  m.scale.setScalar(THREE.MathUtils.clamp(grab.s0 * k, 0.005, 20));
-  m.quaternion.copy(q).multiply(grab.q0);
-  m.position.copy(grab.p0).sub(grab.mid0).multiplyScalar(k).applyQuaternion(q).add(mid);
 }
 
 // ---------- цикл ----------
@@ -263,14 +312,22 @@ renderer.setAnimationLoop(() => {
     if (F.lengthSq() < 1e-4) F.set(0, 0, -1);
     F.normalize();
     R.crossVectors(F, UP);
+    const sz = models.map(m => new THREE.Box3().setFromObject(m).getSize(new THREE.Vector3()));
+    const gap = 0.1;
+    let x = -(sz.reduce((t, v) => t + v.x, 0) + gap * (models.length - 1)) / 2;
+    const depth = Math.min(3, 0.5 + Math.max(0, ...sz.map(v => Math.max(v.x, v.z))) / 2);
     models.forEach((m, i) => {
-      m.position.copy(P).addScaledVector(F, 0.6).addScaledVector(R, (i - (models.length - 1) / 2) * 0.4);
+      m.position.copy(P).addScaledVector(F, depth).addScaledVector(R, x + sz[i].x / 2);
       m.position.y = P.y - 0.15;
+      x += sz[i].x + gap;
     });
   }
 
   sources.forEach((_, i) => updateSource(i));
   interact();
+  sources.forEach((s, i) => {
+    dots[i].material.color.set(s.hold ? 0xffd34d : s.pinching ? 0xff6b6b : (s.valid && pick(s.pos)) ? 0x5ec4b6 : 0xffffff);
+  });
   renderer.render(scene, camera);
 });
 </script>
